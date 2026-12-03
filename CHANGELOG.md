@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.8.0 — what next, focus patches, assignment states, catalog diagnostics
+
+Fixes from the first audit cycle (MCP-01, MCP-02, MCP-03 and the SDK part of CAT-01). Every
+existing output field stays; new fields are added beside them. Works with the shipped Crabrix
+1.2.2; the app changes that complete MCP-03 are listed below.
+
+- **What to study next (MCP-01).** `crabrix_academy_next` started after the current lesson, which
+  is only the one opened last: after a learner looked at a late lesson, unfinished work and earlier
+  gaps disappeared, and at the last step of a path with nothing completed it answered `next: []`.
+  It now returns `resume` (the current lesson when it is not done), `missingPrerequisites` (the
+  path's or course's earlier steps that are not done), `continueAfter` (steps after it), and
+  `next` in the path's order: the unfinished current step, the earliest gaps, then what follows.
+  Each suggestion has a `reason` (`resume`, `earlier_gap`, `continue`, `start`), a `reasonText`
+  and its `position`. `status` is `inProgress`, `earlierStepsLeft`, `pathComplete` or
+  `courseComplete`, with `statusText` and a `scope` summary, so an empty `next` is always
+  explained. A current lesson that is not a step of the chosen path is offered in `resume` only.
+  `crabrix_my_next` shares the function. Both stay read-only and stateless. `basis` now reads
+  `path <id>, current lesson <course>/<lesson>` instead of `… after …`.
+- **Focus patch or replace (MCP-02).** The app replaces its whole focus with each focus message,
+  so `crabrix_set_focus` with only `goal` or `note` wiped the path and concepts. It now patches by
+  default: it reads the focus from the latest snapshot, merges the given fields and sends the full
+  focus. `clear: ["pathId", …]` removes fields (`null` is not accepted); `mode: "replace"` sends
+  exactly what is given. The answer shows the `focus` sent, each field's fate (`fields`: set, kept,
+  cleared, empty), `basedOn.capturedAt` and `status: "pending"`, and says the phone applies it on
+  its next sync instead of claiming it was applied. When every field is given or cleared, the
+  snapshot is not read.
+- **Assignment states (MCP-03).** Recommendations treated bridge-credited lessons as done while
+  assignments did not. Every assignment now has `state` — `pending`, `completed`, `credited` (not
+  open, with `creditedVia`) or `review_requested` — and `open`, by one rule
+  (`assignmentStatus`) in `crabrix_my_progress`, `crabrix_my_lesson` and `crabrix_my_next`.
+  `openAssignments` counts exactly the list `crabrix_my_next` returns; `assignmentStates` counts
+  each state. `done` keeps its meaning (the app's own flag). `crabrix_assign_lessons` takes
+  `intent: "review"` per lesson, sent as `lessons[].intent` (omitted for ordinary assignments, so
+  those messages are unchanged); a review assignment stays open until the app reports it done, never
+  closed by an earlier credit or completion. The snapshot reader accepts an optional
+  `tutor.assigned[].intent`.
+- **Catalog diagnostics (CAT-01, SDK part).** `crabrix_academy_catalog` and
+  `crabrix_academy_search` return `catalog` (`version`, `sourceCommit`, `repository`, `origin`), and
+  each course its App Store availability (`released`, `next-app-version` or `partial` with counts),
+  derived from its lessons unless the API sends a course-level value. `ACADEMY_NOT_FOUND` for a
+  course or lesson names the catalog, says it can be older than the Crabrix app, and carries
+  `catalogVersion` and `sourceCommit` in `details`; a learning path likewise. Search with an unknown
+  `courseId` is now `ACADEMY_NOT_FOUND` instead of an empty list. `crabrix_my_progress` marks each
+  course `inAcademy` and adds `catalogNote` for app courses the catalog lacks. No course list is
+  bundled in the SDK.
+- Tutor-message answers say `status: "pending"`.
+
+App changes that make the app agree (Crabrix after 1.2.2): count credited lessons as done for
+ordinary assignments in the "From your AI tutor" card, keep and echo `intent: "review"`, and mark a
+review assignment done only when the lesson is completed again after it was assigned.
+
 ## 0.7.0 — learning links
 
 Learning links: the learner's agent reads their real progress from the Crabrix app and suggests

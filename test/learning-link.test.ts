@@ -8,7 +8,7 @@ import path from "node:path";
 import { Client, InMemoryTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { AcademyClient } from "../src/academy";
 import { CrabrixError } from "../src/errors";
-import { LearningLinkClient, deriveLearningLinkKeys, learningLinkKeyMaterial, learningLinkPath, learningLinkTokenHash, learningStateFromSnapshot,
+import { LearningLinkClient, assignmentStatus, deriveLearningLinkKeys, learningLinkKeyMaterial, learningLinkPath, learningLinkTokenHash, learningStateFromSnapshot,
   openLearningLinkEnvelope, parseLearningLinkPath, sealLearningLinkEnvelope, validateLearningLinkSnapshot } from "../src/learning-link";
 import { LEARNING_LINK_INSTRUCTIONS, makeLearningLinkServer } from "../src/learning-link-tools";
 import { secretKind, validateLearningState } from "../src/learning-state";
@@ -16,7 +16,7 @@ import { createRemoteHandler } from "../src/remote";
 import { serveHTTP } from "../src/remote-http";
 import { PlaygroundRoom, parseAgentLink } from "../src/room";
 import { startRelay } from "./support/relay";
-import { academyFixture, startAcademyAPI, type FakeLearnLink } from "./support/academy-api";
+import { academyFixture, experiencedPathOverrides, startAcademyAPI, type FakeLearnLink } from "./support/academy-api";
 
 // A copy of crabrix-poc docs/ai-learning/learning-link-vectors.json: the app, the website and this SDK must all match it.
 const V = JSON.parse(readFileSync(path.resolve("test/fixtures/learning-link-vectors.json"), "utf8"));
@@ -57,8 +57,8 @@ const sealSnapshot = async (snapshot: unknown, kind: "snapshot" | "inbox" = "sna
 const fakeLink = async (snapshot: unknown = SNAPSHOT): Promise<FakeLearnLink> => ({ readTokenSha256: V.readTokenSha256, envelope: await sealSnapshot(snapshot), updatedAt: "2026-11-24T10:00:05Z" });
 
 /** The fake website with the vector link, and an in-memory MCP client of that link's server. */
-async function learning(options: { snapshot?: unknown; link?: typeof LINK; clientTitle?: string; timeoutMs?: number } = {}) {
-  const api = await startAcademyAPI({}, { links: { [V.linkId]: await fakeLink(options.snapshot ?? SNAPSHOT) } });
+async function learning(options: { snapshot?: unknown; link?: typeof LINK; clientTitle?: string; timeoutMs?: number; overrides?: Record<string, unknown> } = {}) {
+  const api = await startAcademyAPI(options.overrides ?? {}, { links: { [V.linkId]: await fakeLink(options.snapshot ?? SNAPSHOT) } });
   const academy = new AcademyClient({ origin: api.origin }), links = new LearningLinkClient({ origin: api.origin, timeoutMs: options.timeoutMs });
   const server = makeLearningLinkServer(academy, links, options.link ?? LINK);
   const client = new Client({ name: "claude-test", version: "1", ...(options.clientTitle ? { title: options.clientTitle } : {}) }), [a, b] = InMemoryTransport.createLinkedPair();
@@ -229,7 +229,9 @@ test("LINK-06: crabrix_my_progress and crabrix_my_lesson read the app's record, 
     assert.deepEqual(value.currentLesson, { courseId: "ownership", lessonId: "borrowing", title: titleOf("ownership", "borrowing"), url: "https://crabrix.com/learn/ownership/borrowing/?via=ai", appAvailability: "released" });
     assert.deepEqual(value.weakTopics.map((topic: any) => [topic.lessonId, topic.correctRatio]), [["borrowing", 0.5], ["ownership", 0.8]]);
     assert.equal(value.tutor.pathId, "rust-for-nodejs"); assert.equal(value.tutor.pathTitle, "Rust for Node.js Developers"); assert.equal(value.tutor.openAssignments, 1);
-    assert.deepEqual(value.tutor.assigned.map((item: any) => [item.lessonId, item.done, item.url.endsWith("?via=ai")]), [["slices", false, true], ["hello-rust", true, true]]);
+    assert.deepEqual(value.tutor.assigned.map((item: any) => [item.lessonId, item.done, item.state, item.open, item.url.endsWith("?via=ai")]), [["slices", false, "pending", true, true], ["hello-rust", true, "completed", false, true]]);
+    assert.deepEqual(value.tutor.assignmentStates, { pending: 1, completed: 1, credited: 0, review_requested: 0 });
+    assert.ok(value.courses.every((course: any) => course.inAcademy === true)); assert.equal("catalogNote" in value, false);
     for (const hidden of ["never read", "unknownField", "dropped"]) assert.equal(progress.text.includes(hidden), false, hidden);
     // Each GET carried the read token, never the secret or the write token.
     const gets = api.learn.requests.filter(request => request.method === "GET");
@@ -244,7 +246,7 @@ test("LINK-06: crabrix_my_progress and crabrix_my_lesson read the app's record, 
     assert.equal(current.status, "not_completed"); assert.equal(current.current, true); assert.equal(current.recent, true);
     assert.deepEqual(current.topic, { attempts: 4, correct: 2, correctRatio: 0.5, dueAt: "2026-11-25T00:00:00Z" }); assert.equal(current.assigned, null);
     const assigned = (await call("crabrix_my_lesson", { courseId: "ownership", lessonId: "slices" })).value;
-    assert.deepEqual(assigned.assigned, { assignedAt: "2026-11-24T09:00:00Z", done: false, reason: "Slices next" }); assert.equal(assigned.readOnly, true);
+    assert.deepEqual(assigned.assigned, { assignedAt: "2026-11-24T09:00:00Z", done: false, state: "pending", open: true, reason: "Slices next" }); assert.equal(assigned.readOnly, true);
     const unknown = (await call("crabrix_my_lesson", { courseId: "basics", lessonId: "no-such-lesson" })).value;
     assert.equal(unknown.inAcademy, false); assert.equal(unknown.status, "not_completed");
     assert.equal((await call("crabrix_my_lesson", { courseId: "Basics", lessonId: "x" })).value.error.code, "INVALID_ARGUMENT");
@@ -256,10 +258,12 @@ test("LINK-07: crabrix_my_next is crabrix_academy_next over the app's record; th
   try {
     const next = (await call("crabrix_my_next", { limit: 3 })).value;
     const path = (academyFixture["paths/rust-for-nodejs.json"] as any).steps;
-    assert.match(next.basis, /^path rust-for-nodejs \(the tutor plan's pathId in the Crabrix app\) after ownership\/borrowing \(the Crabrix app's current lesson\)$/);
+    assert.match(next.basis, /^path rust-for-nodejs \(the tutor plan's pathId in the Crabrix app\), current lesson ownership\/borrowing \(the Crabrix app's current lesson\), which is not a step of this path$/);
     // node-what-rust-is is completed (its course was not installed: courseId null), so the path starts after it.
     assert.deepEqual(next.next.map((item: any) => item.lessonId), path.slice(1, 4).map((step: any) => step.lessonId));
-    assert.ok(next.next.every((item: any) => item.url.endsWith("?via=ai")));
+    assert.ok(next.next.every((item: any) => item.url.endsWith("?via=ai") && item.reason === "continue"));
+    // The current lesson is not a path step and not done: it is offered to resume, outside next.
+    assert.equal(next.resume.lessonId, "borrowing"); assert.equal(next.resume.reason, "resume"); assert.equal(next.status, "inProgress");
     assert.equal(next.progressSource, "crabrix-app (learning link, captured 2026-11-24T10:00:00Z)"); assert.match(next.note, /official record/);
     assert.equal(next.capturedAt, "2026-11-24T10:00:00Z");
     assert.deepEqual(next.assigned.map((item: any) => item.lessonId), ["slices"]);
@@ -268,7 +272,8 @@ test("LINK-07: crabrix_my_next is crabrix_academy_next over the app's record; th
     assert.deepEqual(academy.next, next.next);
     const zero = (await call("crabrix_my_next", { pathId: "rust-from-zero", currentLessonId: "basics/hello-rust", limit: 2 })).value;
     // variables is credited, so it counts as done.
-    assert.equal(zero.basis, "path rust-from-zero after basics/hello-rust"); assert.deepEqual(zero.next.map((item: any) => item.lessonId), ["print-formatting", "number-types"]);
+    assert.equal(zero.basis, "path rust-from-zero, current lesson basics/hello-rust"); assert.deepEqual(zero.next.map((item: any) => item.lessonId), ["print-formatting", "number-types"]);
+    assert.equal(zero.resume, null, "hello-rust is completed"); assert.deepEqual(zero.missingPrerequisites, []);
   } finally { await close(); }
   // A tutor path the Academy no longer has is skipped and named.
   const stale = await learning({ snapshot: snapshotWith({ tutor: { pathId: "retired-path" }, currentLesson: null }) });
@@ -335,9 +340,17 @@ test("LINK-09: crabrix_set_focus sends a validated focus; an unknown path or an 
     assert.deepEqual(message, { format: "crabrix.tutor-message", schemaVersion: 1, createdAt: message.createdAt, kind: "focus", pathId: "rust-for-nodejs",
       goal: clip("Write backend services in Rust " + "y".repeat(400), 300), concepts: ["borrowing", "lifetimes", "trait objects", clip("z".repeat(100), 80)], note: "Short sessions.", agent: "claude-test" });
     assert.deepEqual(sent.value.focus, { pathId: message.pathId, goal: message.goal, concepts: message.concepts, note: message.note });
+    // Every field was given, so the snapshot was not needed.
+    assert.equal(sent.value.mode, "patch"); assert.equal("basedOn" in sent.value, false); assert.deepEqual(sent.value.fields, { pathId: "set", goal: "set", concepts: "set", note: "set" });
+    // A note alone is a patch: the focus in the app's snapshot keeps its path, goal and concepts.
     const noteOnly = await call("crabrix_set_focus", { note: "Review closures." });
     assert.equal(noteOnly.error, false);
-    assert.deepEqual(Object.keys((await inbox())[1]).sort(), ["agent", "createdAt", "format", "kind", "note", "schemaVersion"]);
+    const { createdAt: _created, ...patched } = (await inbox())[1];
+    assert.deepEqual(patched, { format: "crabrix.tutor-message", schemaVersion: 1, kind: "focus", pathId: "rust-for-nodejs", goal: "Backend services", concepts: ["borrowing"], note: "Review closures.", agent: "claude-test" });
+    // With mode replace a note alone is the whole focus, as before.
+    const replaced = await call("crabrix_set_focus", { note: "Review closures.", mode: "replace" });
+    assert.equal(replaced.error, false);
+    assert.deepEqual(Object.keys((await inbox())[2]).sort(), ["agent", "createdAt", "format", "kind", "note", "schemaVersion"]);
     const before = posts();
     const path = await call("crabrix_set_focus", { pathId: "no-such-path" });
     assert.equal(path.value.error.code, "ACADEMY_NOT_FOUND"); assert.match(path.text, /Nothing was sent/);
@@ -544,4 +557,162 @@ test("LINK-14: --no-academy and CRABRIX_ACADEMY_MCP=off also pause learning link
     const paused = await fetch(`http://127.0.0.1:${port}${LEARN_PATH}`, { method: "POST", headers: MCP_HEADERS, body: INITIALIZE });
     assert.equal(paused.status, 503); assert.match((await paused.json() as any).error.message, /learning links are paused/);
   } finally { child.kill("SIGTERM"); }
+});
+
+// ---- Audit cycle 1 (0.8.0) -----------------------------------------------------------
+
+test("LINK-15 (MCP-01): crabrix_my_next shares the fix: at the last step of the tutor path with nothing completed it resumes and lists the earliest gaps, and writes nothing", async () => {
+  const snapshot = snapshotWith({ completed: [], credited: [], currentLesson: { courseId: "concurrency", lessonId: "async-runtime" },
+    recentLessons: [{ courseId: "concurrency", lessonId: "async-runtime" }], tutor: { pathId: "rust-for-experienced", assigned: [] } });
+  const { call, api, close } = await learning({ snapshot, overrides: experiencedPathOverrides() });
+  try {
+    const next = (await call("crabrix_my_next", { limit: 3 })).value;
+    assert.equal(next.basis, "path rust-for-experienced (the tutor plan's pathId in the Crabrix app), current lesson concurrency/async-runtime (the Crabrix app's current lesson)");
+    assert.deepEqual(next.next.map((item: any) => [item.lessonId, item.reason]), [["async-runtime", "resume"], ["what-is-rust", "earlier_gap"], ["compiler-feedback", "earlier_gap"]]);
+    assert.equal(next.status, "earlierStepsLeft"); assert.deepEqual(next.continueAfter, []); assert.equal(next.resume.lessonId, "async-runtime");
+    // The same answer as the stateless tool with the audit's arguments.
+    const stateless = (await call("crabrix_academy_next", { pathId: "rust-for-experienced", currentLessonId: "concurrency/async-runtime", completedLessonIds: [], limit: 3 })).value;
+    assert.deepEqual(stateless.next, next.next); assert.equal(stateless.status, next.status); assert.deepEqual(stateless.missingPrerequisites, next.missingPrerequisites);
+    // Read-only: no tutor message was posted and only GETs reached the website.
+    assert.equal(api.learn.inbox.length, 0); assert.ok(api.requests.every(request => request.method === "GET"));
+  } finally { await close(); }
+});
+
+test("LINK-16 (MCP-02): crabrix_set_focus patches by default, so a goal-only focus keeps pathId and concepts; clear and replace are explicit; the answer is pending", async () => {
+  const withNote = snapshotWith({ tutor: { pathId: "rust-for-nodejs", goal: "Backend services", concepts: ["borrowing", "lifetimes"], note: "Short sessions.", assigned: [] } });
+  const { call, inbox, posts, close } = await learning({ snapshot: withNote });
+  try {
+    // The audit case: only a goal. 0.7.0 sent { goal } alone and the app's replace wiped pathId and concepts.
+    const goal = await call("crabrix_set_focus", { goal: "Ship a CLI tool" });
+    assert.equal(goal.error, false, goal.text);
+    const [first] = await inbox();
+    assert.deepEqual({ pathId: first.pathId, goal: first.goal, concepts: first.concepts, note: first.note }, { pathId: "rust-for-nodejs", goal: "Ship a CLI tool", concepts: ["borrowing", "lifetimes"], note: "Short sessions." });
+    assert.deepEqual(goal.value.focus, { pathId: "rust-for-nodejs", goal: "Ship a CLI tool", concepts: ["borrowing", "lifetimes"], note: "Short sessions." });
+    assert.deepEqual(goal.value.fields, { pathId: "kept", goal: "set", concepts: "kept", note: "kept" });
+    assert.equal(goal.value.mode, "patch"); assert.equal(goal.value.sent, true); assert.equal(goal.value.status, "pending");
+    assert.deepEqual(goal.value.basedOn, { capturedAt: SNAPSHOT.capturedAt, syncedAt: "2026-11-24T10:00:05Z" });
+    // It says what was sent and that the phone applies it later; it never claims it was applied.
+    assert.match(goal.value.message, /pending, not applied yet/); assert.match(goal.value.message, /next time it syncs/); assert.match(goal.value.message, /snapshot captured after createdAt/);
+    assert.match(goal.value.warnings[0], /note was kept from the app's snapshot/);
+    // Until the app syncs, the snapshot still has the old focus, so a second patch builds on it (documented: one call per change set).
+    const concepts = (await call("crabrix_set_focus", { concepts: ["traits"] })).value;
+    assert.deepEqual(concepts.focus, { pathId: "rust-for-nodejs", goal: "Backend services", concepts: ["traits"], note: "Short sessions." });
+    // clear removes fields explicitly.
+    const cleared = (await call("crabrix_set_focus", { clear: ["note", "concepts"] })).value;
+    assert.deepEqual(cleared.focus, { pathId: "rust-for-nodejs", goal: "Backend services" });
+    assert.deepEqual(cleared.fields, { pathId: "kept", goal: "kept", concepts: "cleared", note: "cleared" }); assert.equal("warnings" in cleared, false);
+    assert.deepEqual(Object.keys((await inbox())[2]).sort(), ["agent", "createdAt", "format", "goal", "kind", "pathId", "schemaVersion"]);
+    // replace sends exactly what is given, without reading the snapshot.
+    const replaced = (await call("crabrix_set_focus", { mode: "replace", goal: "Only this" })).value;
+    assert.deepEqual(replaced.focus, { goal: "Only this" }); assert.deepEqual(replaced.fields, { pathId: "cleared", goal: "set", concepts: "cleared", note: "cleared" });
+    assert.equal("basedOn" in replaced, false); assert.equal(replaced.mode, "replace");
+    // Refusals send nothing.
+    const sentSoFar = posts();
+    for (const [args, pattern] of [[{ goal: "x", clear: ["goal"] }, /goal is both given and named in clear/], [{ mode: "replace", goal: "x", clear: ["note"] }, /clear is for mode patch/],
+      [{ clear: ["pathId", "goal", "concepts", "note"] }, /leave the focus empty/], [{}, /at least one of pathId, goal, concepts or note/]] as [Record<string, unknown>, RegExp][]) {
+      const refused = await call("crabrix_set_focus", args);
+      assert.equal(refused.value.error.code, "INVALID_ARGUMENT", JSON.stringify(args)); assert.match(refused.text, pattern); assert.match(refused.text, /Nothing was sent/);
+    }
+    // null is not a way to clear (clear is), and clear names only focus fields.
+    assert.equal((await call("crabrix_set_focus", { goal: null })).error, true);
+    assert.equal((await call("crabrix_set_focus", { goal: "x", clear: ["agent"] })).error, true);
+    assert.equal(posts(), sentSoFar);
+  } finally { await close(); }
+  // No tutor plan in the app yet: a patch has nothing to keep.
+  const fresh = await learning({ snapshot: snapshotWith({ tutor: null }) });
+  try {
+    const goalOnly = (await fresh.call("crabrix_set_focus", { goal: "Start" })).value;
+    assert.deepEqual(goalOnly.focus, { goal: "Start" }); assert.deepEqual(goalOnly.fields, { pathId: "empty", goal: "set", concepts: "empty", note: "empty" });
+  } finally { await fresh.close(); }
+  // Every field given or cleared: the snapshot is not needed, so it works before the app's first sync; a patch that needs it sends nothing.
+  const unsynced = await learning();
+  unsynced.api.learn.links.get(V.linkId)!.envelope = undefined;
+  try {
+    const full = await unsynced.call("crabrix_set_focus", { pathId: "rust-for-nodejs", goal: "g", concepts: ["c"], clear: ["note"] });
+    assert.equal(full.error, false, full.text); assert.equal(unsynced.api.learn.requests.filter(request => request.method === "GET").length, 0);
+    const patch = await unsynced.call("crabrix_set_focus", { goal: "g" });
+    assert.equal(patch.value.error.code, "LEARN_LINK_NOT_FOUND"); assert.equal(unsynced.api.learn.inbox.length, 1);
+  } finally { await unsynced.close(); }
+});
+
+test("LINK-17 (MCP-03): a bridge-credited assignment is credited and not open, a review assignment stays open, and open counts match the list", async () => {
+  const snapshot = snapshotWith({
+    completed: [{ courseId: "basics", lessonId: "what-is-rust" }, { courseId: "basics", lessonId: "hello-rust" }, { courseId: "ownership", lessonId: "ownership" }],
+    credited: [{ courseId: "basics", lessonId: "variables", viaLessonId: "node-let-const-to-let-mut" }, { courseId: null, lessonId: "print-formatting", viaLessonId: "node-console-log-to-println" }],
+    tutor: { pathId: "rust-for-nodejs", assigned: [
+      { courseId: "ownership", lessonId: "slices", assignedAt: "2026-11-24T09:00:00Z", done: false },
+      // The audit case: app 1.2.2 says done: false because the lesson is credited, not completed.
+      { courseId: "basics", lessonId: "variables", assignedAt: "2026-11-23T09:00:00Z", done: false, reason: "Variables" },
+      { courseId: "basics", lessonId: "hello-rust", assignedAt: "2026-11-22T09:00:00Z", done: true },
+      // Review assignments: an earlier credit or completion does not close them; only the app's done does.
+      { courseId: "basics", lessonId: "print-formatting", assignedAt: "2026-11-24T08:00:00Z", done: false, intent: "review" },
+      { courseId: "basics", lessonId: "what-is-rust", assignedAt: "2026-11-24T07:00:00Z", done: false, intent: "review" },
+      { courseId: "ownership", lessonId: "ownership", assignedAt: "2026-11-21T07:00:00Z", done: true, intent: "review" },
+    ] } });
+  const { call, close } = await learning({ snapshot });
+  try {
+    const progress = (await call("crabrix_my_progress")).value;
+    assert.deepEqual(progress.tutor.assigned.map((item: any) => [item.lessonId, item.state, item.open, item.done, item.intent ?? "study"]), [
+      ["slices", "pending", true, false, "study"], ["variables", "credited", false, false, "study"], ["hello-rust", "completed", false, true, "study"],
+      ["print-formatting", "review_requested", true, false, "review"], ["what-is-rust", "review_requested", true, false, "review"], ["ownership", "completed", false, true, "review"]]);
+    const credited = progress.tutor.assigned.find((item: any) => item.lessonId === "variables");
+    assert.deepEqual([credited.creditedVia.courseId, credited.creditedVia.lessonId], ["rust-for-nodejs-developers", "node-let-const-to-let-mut"]);
+    assert.equal(progress.tutor.openAssignments, 3);
+    assert.deepEqual(progress.tutor.assignmentStates, { pending: 1, completed: 2, credited: 1, review_requested: 2 });
+    assert.match(progress.tutor.assignmentNote, /credited \(a completed bridge lesson covers it; not open\)/);
+    // crabrix_my_next lists exactly the open ones: the count and the list agree.
+    const next = (await call("crabrix_my_next")).value;
+    assert.deepEqual(next.assigned.map((item: any) => [item.lessonId, item.state]), [["slices", "pending"], ["print-formatting", "review_requested"], ["what-is-rust", "review_requested"]]);
+    assert.equal(next.assigned.length, progress.tutor.openAssignments);
+    // Recommendations agree: credited lessons are done for next too.
+    const zero = (await call("crabrix_my_next", { pathId: "rust-from-zero", limit: 5 })).value;
+    assert.ok(zero.next.every((item: any) => !["variables", "print-formatting"].includes(item.lessonId)), JSON.stringify(zero.next.map((item: any) => item.lessonId)));
+    // crabrix_my_lesson shows the same state.
+    const lesson = (await call("crabrix_my_lesson", { courseId: "basics", lessonId: "variables" })).value;
+    assert.equal(lesson.status, "credited"); assert.equal(lesson.assigned.state, "credited"); assert.equal(lesson.assigned.open, false); assert.equal(lesson.assigned.done, false);
+    const review = (await call("crabrix_my_lesson", { courseId: "basics", lessonId: "print-formatting" })).value;
+    assert.equal(review.status, "credited"); assert.deepEqual(review.assigned, { assignedAt: "2026-11-24T08:00:00Z", done: false, state: "review_requested", open: true, intent: "review" });
+  } finally { await close(); }
+  // The rule on its own: what the app's card must also do.
+  const record = { completed: [{ courseId: null, lessonId: "a" }], credited: [{ courseId: "c", lessonId: "b", viaLessonId: "bridge" }] };
+  const assignment = (lessonId: string, fields: Record<string, unknown> = {}) => ({ courseId: "c", lessonId, assignedAt: null, done: false, reason: null, intent: "study" as const, ...fields }) as any;
+  assert.deepEqual(assignmentStatus(record, assignment("a")), { state: "completed", open: false }, "a completion whose course was not installed counts");
+  assert.deepEqual(assignmentStatus(record, assignment("b")), { state: "credited", open: false, viaLessonId: "bridge" });
+  assert.deepEqual(assignmentStatus(record, assignment("x")), { state: "pending", open: true });
+  assert.deepEqual(assignmentStatus(record, assignment("x", { done: true })), { state: "completed", open: false });
+  assert.deepEqual(assignmentStatus(record, assignment("b", { intent: "review" })), { state: "review_requested", open: true });
+  assert.deepEqual(assignmentStatus(record, assignment("a", { intent: "review" })), { state: "review_requested", open: true });
+  assert.deepEqual(assignmentStatus(record, assignment("b", { intent: "review", done: true })), { state: "completed", open: false });
+  assert.deepEqual(assignmentStatus({ ...record, credited: [{ courseId: "other", lessonId: "b", viaLessonId: "bridge" }] }, assignment("b")), { state: "pending", open: true }, "a credit in another course is not this lesson");
+  // The snapshot reader: intent is optional; "review" is kept, another string is an ordinary assignment, a non-string is refused.
+  const read = (intent: unknown) => validateLearningLinkSnapshot(snapshotWith({ tutor: { assigned: [{ courseId: "ownership", lessonId: "slices", done: false, intent }] } })).tutor!.assigned[0].intent;
+  assert.equal(read(undefined), "study"); assert.equal(read(null), "study"); assert.equal(read("review"), "review"); assert.equal(read("practice"), "study");
+  assert.throws(() => read(1), crabrixError("LEARN_LINK_UNAVAILABLE", /tutor\.assigned\[0\]\.intent/));
+  // crabrix_assign_lessons sends intent only for a review; an ordinary assignment's message is unchanged.
+  const sender = await learning();
+  try {
+    const sent = await sender.call("crabrix_assign_lessons", { lessons: [{ courseId: "basics", lessonId: "variables", intent: "review", reason: "Again, without the bridge" }, { courseId: "ownership", lessonId: "slices", intent: "study" }] });
+    assert.equal(sent.error, false, sent.text); assert.equal(sent.value.status, "pending");
+    assert.deepEqual(sent.value.lessons.map((lesson: any) => [lesson.lessonId, lesson.intent ?? null]), [["variables", "review"], ["slices", null]]);
+    const [message] = await sender.inbox();
+    assert.deepEqual(message.lessons, [{ courseId: "basics", lessonId: "variables", reason: "Again, without the bridge", intent: "review" }, { courseId: "ownership", lessonId: "slices" }]);
+    assert.equal((await sender.call("crabrix_assign_lessons", { lessons: [{ courseId: "ownership", lessonId: "slices", intent: "later" }] })).error, true);
+  } finally { await sender.close(); }
+});
+
+test("LINK-18 (CAT-01): crabrix_my_progress names app courses the public catalog does not have yet", async () => {
+  const snapshot = snapshotWith({ courses: [...SNAPSHOT.courses, { courseId: "tokio", title: "Tokio", version: "1.1.0", lessonCount: 22, completed: 1 }],
+    completed: [...SNAPSHOT.completed, { courseId: "tokio", lessonId: "spawn-tasks" }] });
+  const { call, close } = await learning({ snapshot });
+  try {
+    const progress = (await call("crabrix_my_progress")).value;
+    const tokio = progress.courses.find((course: any) => course.courseId === "tokio");
+    assert.deepEqual([tokio.inAcademy, tokio.installed, tokio.title, tokio.completed], [false, true, "Tokio", 1]);
+    assert.equal(progress.courses.find((course: any) => course.courseId === "basics").inAcademy, true);
+    assert.match(progress.catalogNote, new RegExp(`^Not in Crabrix Academy catalog ${academyFixture["index.json"].catalogVersion}: tokio\\.`)); assert.match(progress.catalogNote, /older than the Crabrix app/);
+    const lesson = (await call("crabrix_my_lesson", { courseId: "tokio", lessonId: "spawn-tasks" })).value;
+    assert.equal(lesson.status, "completed"); assert.equal(lesson.inAcademy, false);
+    const read = await call("crabrix_academy_get_lesson", { courseId: "tokio", lessonId: "spawn-tasks" });
+    assert.equal(read.value.error.code, "ACADEMY_NOT_FOUND"); assert.match(read.text, /No course tokio in Crabrix Academy catalog/); assert.match(read.text, /older than the Crabrix app/);
+  } finally { await close(); }
 });

@@ -102,7 +102,13 @@ export type SnapshotLesson = { courseId: string | null; lessonId: string };
 export type SnapshotCredited = SnapshotLesson & { viaLessonId: string };
 export type SnapshotCourse = { courseId: string; title: string | null; version: string | null; lessonCount: number | null; completed: number | null };
 export type SnapshotTopic = { lessonId: string; attempts: number; correct: number; dueAt: string | null };
-export type SnapshotAssignment = { courseId: string; lessonId: string; assignedAt: string | null; done: boolean; reason: string | null };
+/**
+ * `intent` is "review" only when the app echoes a review assignment (an app that keeps them); an
+ * older app never sends it, so every assignment is "study". For a review assignment `done` means
+ * the app saw the lesson completed again after `assignedAt`; otherwise it means the lesson is in `completed`.
+ */
+export type SnapshotAssignment = { courseId: string; lessonId: string; assignedAt: string | null; done: boolean; reason: string | null; intent: AssignmentIntent };
+export type AssignmentIntent = "study" | "review";
 export type SnapshotTutor = { pathId: string | null; goal: string | null; concepts: string[]; note: string | null; assigned: SnapshotAssignment[] };
 export type LearningLinkSnapshot = {
   format: typeof LEARNING_LINK_SNAPSHOT_FORMAT; schemaVersion: 1; capturedAt: string; app: string | null; device: string | null;
@@ -242,10 +248,38 @@ function readTutor(value: unknown, reader: SnapshotReader): SnapshotTutor | unde
     const courseId = reader.id(lesson.courseId, `${path}.courseId`, false), lessonId = reader.id(lesson.lessonId, `${path}.lessonId`, false);
     const assignedAt = reader.time(lesson.assignedAt, `${path}.assignedAt`, true), reason = reader.text(lesson.reason, `${path}.reason`, L.reason);
     if (lesson.done !== undefined && typeof lesson.done !== "boolean") reader.fail(`${path}.done`, "must be true or false");
-    return courseId && lessonId && assignedAt !== undefined && reason !== undefined ? { courseId, lessonId, assignedAt, done: lesson.done === true, reason } : undefined;
+    // Optional and additive: "review", or anything else (a future intent) read as an ordinary assignment.
+    if (lesson.intent !== undefined && lesson.intent !== null && typeof lesson.intent !== "string") reader.fail(`${path}.intent`, "must be a string or null");
+    const intent: AssignmentIntent = lesson.intent === "review" ? "review" : "study";
+    return courseId && lessonId && assignedAt !== undefined && reason !== undefined ? { courseId, lessonId, assignedAt, done: lesson.done === true, reason, intent } : undefined;
   }).filter((item): item is SnapshotAssignment => !!item);
   if (goal === undefined || note === undefined) return undefined;
   return { pathId, goal, concepts, note, assigned };
+}
+
+// ---- Assignment states (the same rule as the app's "From your AI tutor" card) ------
+
+/**
+ * pending: not done yet. completed: the app's own checks completed the lesson. credited: a completed
+ * bridge lesson credits it, which recommendations already treat as done. review_requested: a review
+ * assignment the app has not seen completed again since it was assigned.
+ */
+export type AssignmentState = "pending" | "completed" | "credited" | "review_requested";
+export type AssignmentStatus = { state: AssignmentState; open: boolean; viaLessonId?: string };
+
+/**
+ * One rule for every tool, so open counts and lists agree: an ordinary assignment is completed when
+ * the app marks it done or lists the lesson as completed, credited when a bridge lesson credits it,
+ * and pending otherwise. A review assignment is never closed by an earlier completion or credit: it
+ * stays review_requested until the app marks it done. Only pending and review_requested are open.
+ */
+export function assignmentStatus(snapshot: Pick<LearningLinkSnapshot, "completed" | "credited">, item: SnapshotAssignment): AssignmentStatus {
+  if (item.intent === "review") return item.done ? { state: "completed", open: false } : { state: "review_requested", open: true };
+  const same = (lesson: SnapshotLesson) => lesson.lessonId === item.lessonId && (lesson.courseId === null || lesson.courseId === item.courseId);
+  if (item.done || snapshot.completed.some(same)) return { state: "completed", open: false };
+  const credit = snapshot.credited.find(same);
+  if (credit) return { state: "credited", open: false, viaLessonId: credit.viaLessonId };
+  return { state: "pending", open: true };
 }
 
 /**
@@ -266,7 +300,8 @@ export function learningStateFromSnapshot(snapshot: LearningLinkSnapshot): Recor
 
 // ---- Tutor messages (written only by this server) -------------------------------
 
-export type TutorLesson = { courseId: string; lessonId: string; reason?: string };
+/** `intent` is sent only as "review"; an app that does not know it keeps an ordinary assignment. */
+export type TutorLesson = { courseId: string; lessonId: string; reason?: string; intent?: "review" };
 export type TutorMessage = {
   format: typeof TUTOR_MESSAGE_FORMAT; schemaVersion: 1; createdAt: string; kind: "assign" | "focus";
   lessons?: TutorLesson[]; pathId?: string; goal?: string; concepts?: string[]; note?: string; agent?: string;

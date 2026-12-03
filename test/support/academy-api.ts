@@ -9,6 +9,30 @@ import type { AcademyToolOptions } from "../../src/academy-tools";
 // test/fixtures/academy-v1.json: a faithful subset of the public Academy API v1.
 export const academyFixture = JSON.parse(readFileSync(path.resolve("test/fixtures/academy-v1.json"), "utf8")) as Record<string, any>;
 
+/**
+ * The site's rust-for-experienced path (crabrix-poc site/content/academy-paths.json): the path of the
+ * audit's LIVE reproduction, which ends with concurrency/async-runtime. Every step is in the fixture.
+ */
+export const EXPERIENCED_STEPS = ["basics/what-is-rust", "basics/compiler-feedback", "basics/enums", "basics/pattern-matching", "basics/option-result", "basics/recoverable-errors",
+  "ownership/ownership", "ownership/borrowing", "ownership/slices", "ownership/copy-clone", "ownership/lifetimes-intro", "ownership/mutable-borrows", "ownership/owned-or-borrowed",
+  "ownership/generics", "ownership/traits", "ownership/closures", "ownership/iterators", "ownership/trait-objects", "ownership/lifetimes", "projects/modules", "projects/errors",
+  "projects/testing", "projects/dependencies", "concurrency/concurrency", "concurrency/shared-state", "concurrency/send-sync", "concurrency/futures", "concurrency/async-runtime"];
+/** API overrides that add rust-for-experienced to the fixture, built the way the site builds a path (title, URL, unit title as note). */
+export function experiencedPathOverrides(): Record<string, unknown> {
+  const index = academyFixture["index.json"];
+  const steps = EXPERIENCED_STEPS.map(key => {
+    const [courseId, lessonId] = key.split("/"), ref = index.lessons.find((lesson: any) => lesson.courseId === courseId && lesson.id === lessonId);
+    if (!ref) throw new Error(`fixture lesson missing: ${key}`);
+    const unit = index.courses.find((course: any) => course.id === courseId).units.find((item: any) => item.id === ref.unitId);
+    return { courseId, lessonId, title: ref.title, url: ref.url, note: unit.title };
+  });
+  const path = { id: "rust-for-experienced", title: "Rust for Experienced Programmers", audience: "Developers who already ship code in another language", description: "What is new in Rust, without re-teaching programming." };
+  return {
+    "index.json": { ...index, paths: [...index.paths, { ...path, stepCount: steps.length }] },
+    "paths/rust-for-experienced.json": { schemaVersion: 1, catalogVersion: index.catalogVersion, ...path, steps },
+  };
+}
+
 /** A learning link the fake website knows: the SHA-256 hex of its read token's text, and the app's latest snapshot envelope. */
 export type FakeLearnLink = { readTokenSha256: string; envelope?: unknown; updatedAt?: string };
 /**

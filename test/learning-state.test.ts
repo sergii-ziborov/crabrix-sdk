@@ -552,21 +552,23 @@ test("TOOLS-06: next and learning_path default pathId and currentLessonId from t
   const api = await startAcademyAPI(), { call, close } = await academyClient(api.origin);
   const onPath = state({ learningPath: "rust-for-nodejs", currentLesson: { courseId: "rust-for-nodejs-developers", lessonId: "node-no-garbage-collector" } });
   try {
+    // This state has no officialProgress, so nothing is done: the current step is resumed and the step before it is a gap.
     const next = (await call("crabrix_academy_next", { learningState: onPath, limit: 2 })).value;
-    assert.deepEqual(next.next.map((item: any) => item.lessonId), ["node-types-are-checked-not-erased", "node-console-log-to-println"]);
-    assert.equal(next.basis, "path rust-for-nodejs (the learning state's learningPath) after rust-for-nodejs-developers/node-no-garbage-collector (the learning state's currentLesson)");
+    assert.deepEqual(next.next.map((item: any) => [item.lessonId, item.reason]), [["node-no-garbage-collector", "resume"], ["node-what-rust-is", "earlier_gap"]]);
+    assert.deepEqual(next.continueAfter.map((item: any) => item.lessonId), ["node-types-are-checked-not-erased", "node-console-log-to-println"]);
+    assert.equal(next.basis, "path rust-for-nodejs (the learning state's learningPath), current lesson rust-for-nodejs-developers/node-no-garbage-collector (the learning state's currentLesson)");
     assert.equal("paths" in next, false);
-    // Explicit arguments win over the state.
+    // Explicit arguments win over the state. A current lesson outside the path is offered in resume, and next follows the path.
     const explicitPath = (await call("crabrix_academy_next", { learningState: onPath, pathId: "rust-from-zero", limit: 1 })).value;
-    assert.equal(explicitPath.basis, "path rust-from-zero after rust-for-nodejs-developers/node-no-garbage-collector (the learning state's currentLesson)");
-    assert.equal(explicitPath.next[0].lessonId, "what-is-rust");
+    assert.equal(explicitPath.basis, "path rust-from-zero, current lesson rust-for-nodejs-developers/node-no-garbage-collector (the learning state's currentLesson), which is not a step of this path");
+    assert.equal(explicitPath.next[0].lessonId, "what-is-rust"); assert.equal(explicitPath.resume.lessonId, "node-no-garbage-collector"); assert.equal("position" in explicitPath.resume, false);
     const explicitLesson = (await call("crabrix_academy_next", { learningState: onPath, currentLessonId: "node-what-rust-is", limit: 1 })).value;
-    assert.equal(explicitLesson.basis, "path rust-for-nodejs (the learning state's learningPath) after rust-for-nodejs-developers/node-what-rust-is");
-    assert.equal(explicitLesson.next[0].lessonId, "node-no-garbage-collector");
+    assert.equal(explicitLesson.basis, "path rust-for-nodejs (the learning state's learningPath), current lesson rust-for-nodejs-developers/node-what-rust-is");
+    assert.equal(explicitLesson.next[0].lessonId, "node-what-rust-is"); assert.equal(explicitLesson.continueAfter[0].lessonId, "node-no-garbage-collector");
     // Only a current lesson: course order, and the path list is offered.
     const lessonOnly = (await call("crabrix_academy_next", { learningState: state({ currentLesson: { courseId: "basics", lessonId: "what-is-rust" } }), limit: 1 })).value;
-    assert.equal(lessonOnly.basis, "course order after basics/what-is-rust (the learning state's currentLesson)");
-    assert.equal(lessonOnly.next[0].lessonId, "hello-rust"); assert.ok(Array.isArray(lessonOnly.paths));
+    assert.equal(lessonOnly.basis, "course order of basics, current lesson basics/what-is-rust (the learning state's currentLesson)");
+    assert.equal(lessonOnly.next[0].lessonId, "what-is-rust"); assert.equal(lessonOnly.continueAfter[0].lessonId, "hello-rust"); assert.ok(Array.isArray(lessonOnly.paths));
     // A stale path or lesson in the state is skipped and named, never an error.
     const stale = await call("crabrix_academy_next", { learningState: state({ learningPath: "retired-path", currentLesson: { courseId: "basics", lessonId: "no-such-lesson" } }), limit: 1 });
     assert.equal(stale.error, false, stale.text);

@@ -1,13 +1,13 @@
 {
-  "version": "0.7.0",
+  "version": "0.8.0",
   "sha256": {
-    "dist/cli.mjs": "0c73f94ff5e41caea1f03bd28426e62285a2b53c00f56e176f3b0665d37a8aa9",
-    "crates/crabrix/runtime/bridge.mjs": "0c73f94ff5e41caea1f03bd28426e62285a2b53c00f56e176f3b0665d37a8aa9",
-    "go/crabrix/runtime/bridge.mjs": "0c73f94ff5e41caea1f03bd28426e62285a2b53c00f56e176f3b0665d37a8aa9"
+    "dist/cli.mjs": "ee82a16a23c6c3a939c2c037dc0c41996014461020573ea93dacf122cd472e1a",
+    "crates/crabrix/runtime/bridge.mjs": "ee82a16a23c6c3a939c2c037dc0c41996014461020573ea93dacf122cd472e1a",
+    "go/crabrix/runtime/bridge.mjs": "ee82a16a23c6c3a939c2c037dc0c41996014461020573ea93dacf122cd472e1a"
   },
   "requires": "Node.js 22+",
   "source": "src/cli.ts and src/core",
-  "npmPackage": "crabrix@0.7.0",
+  "npmPackage": "crabrix@0.8.0",
   "documentFormats": [
     1,
     2

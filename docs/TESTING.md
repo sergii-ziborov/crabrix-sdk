@@ -77,6 +77,17 @@ exact message), error mapping, the 10-second cache, `serve-http` routing beside 
 and room agent links, the concurrency limit and the kill switch (in process and through the built
 CLI).
 
+The first audit cycle's cases are reproduced as named tests. `ACADEMY-14` / `LINK-15` (MCP-01):
+the LIVE request (`rust-for-experienced`, current `concurrency/async-runtime`, nothing completed,
+which answered `next: []` in 0.7.0) now resumes the current lesson and lists the earliest gaps;
+also a peek at a late lesson, ordinary progress and `pathComplete`. The fixture has no
+`rust-for-experienced`, so `experiencedPathOverrides()` in `test/support/academy-api.ts` adds the
+site's 28 steps (all fixture lessons) as API overrides. `LINK-16` (MCP-02): a goal-only focus keeps
+`pathId` and `concepts`; `clear`, `mode: "replace"` and the refusals. `LINK-17` (MCP-03): a
+bridge-credited assignment is `credited` and not open, review assignments stay open, and
+`openAssignments` equals the list. `ACADEMY-15` / `LINK-18` (CAT-01): catalog provenance, course
+availability and the "catalog older than the app" errors.
+
 `test/learning-state.test.ts` covers the AI Learning State v1 (every field rule, secret
 patterns, the newer-version refusal, each merge rule, and idempotence over 200 seeded random
 pairs), the `.crabrixprogress` reader, the learning-state and backup tools through an
