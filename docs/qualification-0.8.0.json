@@ -1,0 +1,36 @@
+{
+ "version": "0.8.0",
+ "date": "2026-12-03",
+ "jsTests": 138,
+ "newTests": [
+  "ACADEMY-14",
+  "ACADEMY-15",
+  "LINK-15",
+  "LINK-16",
+  "LINK-17",
+  "LINK-18"
+ ],
+ "rustUnitTests": 5,
+ "goTests": "passed (go test -race, go vet)",
+ "ci": "Verify SDKs green on ubuntu-latest, macos-latest and windows-latest (PR #3)",
+ "auditItems": {
+  "MCP-01": "resume / missingPrerequisites / continueAfter with status; LIVE next:[] case now returns the resume step and earlier gaps",
+  "MCP-02": "crabrix_set_focus patches by default (snapshot merge), clear:[...] and mode:replace; pending until the phone syncs",
+  "MCP-03": "assignment states pending|completed|credited|review_requested, shared with Crabrix app 1.2.3",
+  "CAT-01": "catalog version, sourceCommit and per-course appAvailability in catalog/search; ACADEMY_NOT_FOUND names the catalog version"
+ },
+ "npmTarballSHA256": "46f0a6e943025268479cd187ae81244926d7e37b2f95c7381d4feae3aaca0385",
+ "npm": "crabrix@0.8.0 published 2026-12-03, dist-tag latest; registry tarball has the same SHA-256",
+ "cratesIo": "crabrix 0.8.0 published",
+ "goProxy": "github.com/sergii-ziborov/crabrix-sdk/go/crabrix v0.8.0 resolved through proxy.golang.org",
+ "mcpRegistry": "io.github.sergii-ziborov/crabrix 0.8.0 published, isLatest",
+ "githubRelease": "https://github.com/sergii-ziborov/crabrix-sdk/releases/tag/v0.8.0",
+ "production": {
+  "mcp": "https://crabrix.com/mcp/academy answers serverInfo.version 0.8.0 (Hostwatch image sha256:628607a1\u2026)",
+  "catalog": "crabrix_academy_catalog courseId sqlite returns SQLite for Your App (catalog b17cd79e2b3e); search Axum returns 21 results; node-promises-to-futures reports released",
+  "site": "crabrix.com image sha256:e6881e48\u2026 serves the 12-course snapshot and /downloads/crabrix-0.8.0.tgz (npm-identical)"
+ },
+ "notRunForThisRelease": [
+  "learning-link tools against a phone with app 1.2.3 (ships in Crabrix 1.2.3, in App Review)"
+ ]
+}
