@@ -13,6 +13,8 @@ export type AppAvailability = "released" | "next-app-version";
 export type AcademyCourse = {
   id: string; title: string; subtitle: string; level: string; order: number; url: string; lessonCount: number;
   units: { id: string; title: string; subtitle: string; lessonIds: string[] }[];
+  /** Read when the API sends it; otherwise a course's availability is derived from its lessons'. */
+  appAvailability?: AppAvailability;
 };
 export type AcademyPathSummary = { id: string; title: string; audience: string; description: string; stepCount: number };
 export type AcademyExampleSummary = { id: string; title: string; detail: string; difficulty: string; category: string; concepts: string[] };
@@ -52,6 +54,30 @@ export function checkId(value: string, what: string): string {
   return value;
 }
 
+// ---- Which catalog answered ---------------------------------------------------
+
+/** The catalog an answer came from: its version, the crabrix-courses commit it was built from (when the API names it) and the site read. */
+export function catalogInfo(index: AcademyIndex, origin: string) {
+  const commit = typeof index.source?.commit === "string" ? index.source.commit : undefined, repository = typeof index.source?.repository === "string" ? index.source.repository : undefined;
+  return { version: index.catalogVersion, ...(commit ? { sourceCommit: commit } : {}), ...(repository ? { repository } : {}), origin };
+}
+const catalogDetails = (index: AcademyIndex) => ({ catalogVersion: index.catalogVersion, ...(typeof index.source?.commit === "string" ? { sourceCommit: index.source.commit } : {}) });
+/** Why an id the learner or the app knows can be missing here. */
+export const CATALOG_MAY_LAG = "The public Academy catalog can be older than the Crabrix app: a course or lesson the app already has may not be published here yet.";
+
+/** ACADEMY_NOT_FOUND for a course id, naming the catalog that was read. */
+export function courseNotFound(index: AcademyIndex, courseId: string): CrabrixError {
+  return new CrabrixError("ACADEMY_NOT_FOUND", `No course ${courseId} in Crabrix Academy catalog ${index.catalogVersion}. ${CATALOG_MAY_LAG} Call crabrix_academy_catalog without courseId for the courses it has.`,
+    { courseId, ...catalogDetails(index) });
+}
+/** ACADEMY_NOT_FOUND for a lesson: a course the catalog lacks is named as such. */
+export function lessonNotFound(index: AcademyIndex, courseId: string | null, lessonId: string): CrabrixError {
+  if (courseId && !index.courses.some(course => course.id === courseId)) return courseNotFound(index, courseId);
+  const name = courseId ? `${courseId}/${lessonId}` : lessonId;
+  return new CrabrixError("ACADEMY_NOT_FOUND", `No lesson ${name} in Crabrix Academy catalog ${index.catalogVersion}. ${CATALOG_MAY_LAG} Use crabrix_academy_search or crabrix_academy_catalog for ids.`,
+    { ...(courseId ? { courseId } : {}), lessonId, ...catalogDetails(index) });
+}
+
 type Entry = { etag: string | null; body: string; fetchedAt: number };
 
 export class AcademyClient {
@@ -76,15 +102,26 @@ export class AcademyClient {
     return index;
   }
   async lesson(courseId: string, lessonId: string): Promise<AcademyLesson> {
-    return JSON.parse(await this.#text(`lessons/${encodeURIComponent(checkId(courseId, "course"))}/${encodeURIComponent(checkId(lessonId, "lesson"))}.json`));
+    const path = `lessons/${encodeURIComponent(checkId(courseId, "course"))}/${encodeURIComponent(checkId(lessonId, "lesson"))}.json`;
+    try { return JSON.parse(await this.#text(path)); } catch (error) { throw await this.#explain(error, index => lessonNotFound(index, courseId, lessonId)); }
   }
   async path(pathId: string): Promise<AcademyPath> {
-    return JSON.parse(await this.#text(`paths/${encodeURIComponent(checkId(pathId, "learning path"))}.json`));
+    try { return JSON.parse(await this.#text(`paths/${encodeURIComponent(checkId(pathId, "learning path"))}.json`)); } catch (error) {
+      throw await this.#explain(error, index => new CrabrixError("ACADEMY_NOT_FOUND", `No learning path ${pathId} in Crabrix Academy catalog ${index.catalogVersion}. Use one from crabrix_academy_learning_path.`,
+        { pathId, ...catalogDetails(index) }));
+    }
   }
   async example(exampleId: string): Promise<AcademyExample> {
     return JSON.parse(await this.#text(`examples/${encodeURIComponent(checkId(exampleId, "example"))}.json`));
   }
   async contract(): Promise<string> { return this.#text("teaching-contract.md"); }
+
+  /** A 404 explained with the catalog that was read; any other failure, or an unreachable index, unchanged. */
+  async #explain(error: unknown, explain: (index: AcademyIndex) => CrabrixError): Promise<unknown> {
+    if (!(error instanceof CrabrixError) || error.code !== "ACADEMY_NOT_FOUND") return error;
+    const index = await this.index().catch(() => null);
+    return index ? explain(index) : error;
+  }
 
   /** One request per path at a time; a fresh copy is reused, a stale one is revalidated. */
   #text(path: string, limit = MAX_BYTES): Promise<string> {

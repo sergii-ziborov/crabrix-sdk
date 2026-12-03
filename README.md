@@ -55,7 +55,7 @@ appear below.*
 ```sh
 npm install crabrix
 # or start an MCP server without a global install
-npx -y crabrix@0.7.0
+npx -y crabrix@0.8.0
 ```
 
 Node.js 22+. ESM, CommonJS and TypeScript declarations are included. The released
@@ -124,7 +124,7 @@ computer and joins it as a named participant. It can also create a room itself w
 | Your client | Install once | Do not also |
 | --- | --- | --- |
 | Claude Code | The [plugin](#claude-code-plugin). It registers the server and adds a handoff skill. | Run `claude mcp add` or a global npm install. |
-| Codex | `codex mcp add crabrix -- npx -y crabrix@0.7.0` | Add a second Crabrix entry. |
+| Codex | `codex mcp add crabrix -- npx -y crabrix@0.8.0` | Add a second Crabrix entry. |
 | Cursor | The [JSON config](#any-client-with-local-stdio-mcp) in `~/.cursor/mcp.json`. | Add a second Crabrix entry. |
 | Another client with local stdio MCP | The same JSON config, using Node.js 22+. | Add the plugin as well. |
 | Your own application | The JavaScript, Rust or Go library. | Run a separate MCP server for it. |
@@ -149,7 +149,7 @@ nothing and cannot run code, and the session ends when the agent disconnects, af
 idle minutes or with the room. The Crabrix app gives only local agent links, which this
 path refuses. To keep the key off every server, use Way 1.
 
-Check a setup with `crabrix doctor`, or `npx -y crabrix@0.7.0 doctor`. It reports the
+Check a setup with `crabrix doctor`, or `npx -y crabrix@0.8.0 doctor`. It reports the
 version, Node, DNS, TLS, relay reachability and proxy variables. It opens no room,
 reads no source and changes no setting; add `--json` for a machine-readable report.
 
@@ -164,7 +164,7 @@ its single registration with the config below, and remove a global copy with
 /plugin install crabrix@crabrix
 ```
 
-The plugin starts `npx -y crabrix@0.7.0` and adds a `crabrix-handoff` skill for sharing,
+The plugin starts `npx -y crabrix@0.8.0` and adds a `crabrix-handoff` skill for sharing,
 reviewing and running Rust. It needs Node.js 22+. Outside a session, use
 `claude plugin marketplace add` and `claude plugin install` with the same arguments.
 
@@ -173,13 +173,13 @@ reviewing and running Rust. It needs Node.js 22+. Outside a session, use
 ```json
 {
   "mcpServers": {
-    "crabrix": { "command": "npx", "args": ["-y", "crabrix@0.7.0"] }
+    "crabrix": { "command": "npx", "args": ["-y", "crabrix@0.8.0"] }
   }
 }
 ```
 
 In Claude Code without the plugin, the equivalent is
-`claude mcp add --transport stdio crabrix -- npx -y crabrix@0.7.0`.
+`claude mcp add --transport stdio crabrix -- npx -y crabrix@0.8.0`.
 
 Ask your assistant to create a Playground, then open its complete private link.
 The MCP server exposes eighteen tools: `crabrix_create`, `crabrix_connect`, `crabrix_status`, `crabrix_snapshot`,
@@ -266,6 +266,36 @@ website can count visits that came from an agent. It is the only thing added; th
 identifier. A lesson's Playground link may say what it opens (`kind`: `lesson-project`,
 `practice-copy` or `algorithm-trace`; `example-copy` for an example).
 
+The tools read the catalog the website publishes; the SDK bundles no course list.
+`crabrix_academy_catalog` and `crabrix_academy_search` name the catalog they read in `catalog`
+(`version`, the crabrix-courses `sourceCommit` and `repository` when the API sends them, and the
+site `origin`), and each course says whether it is in the App Store app: `appAvailability`
+`released`, `next-app-version` or `partial` (with `appLessons` counts and an `appNote`). The
+public catalog can be older than the Crabrix app, so a course the app already has may be missing:
+`ACADEMY_NOT_FOUND` for a course or lesson says so and carries `catalogVersion` and `sourceCommit`
+in `details`. `crabrix_academy_search` with a `courseId` the catalog lacks is `ACADEMY_NOT_FOUND`
+rather than an empty result.
+
+### What to study next
+
+`crabrix_academy_next` (and `crabrix_my_next` over a learning link) is read-only and stateless:
+it never writes progress. The current lesson is only the one opened last, so it never hides
+other work:
+
+| Field | Meaning |
+|---|---|
+| `resume` | The current lesson when it is not done (or `null`). |
+| `missingPrerequisites` | Earlier steps of the path (or of the current lesson's course) that are not done: the gaps before the current lesson. |
+| `continueAfter` | Steps after the current lesson that are not done (every open step when the current lesson is not on the path). |
+| `next` | The suggestions in the path's order: the current lesson when it is a step and unfinished, then the earliest gaps, then what follows. |
+| `status` | `inProgress`; `earlierStepsLeft` (nothing is left after the current lesson, but earlier steps are not done); `pathComplete` or `courseComplete` (everything is done, so `next` is empty on purpose). `statusText` explains it. |
+| `scope` | `kind` (`path`, `course` or `start`), `id`, `steps`, `done`, `currentStep`, `earlierGaps`, `remainingAfter`. |
+
+Every suggestion has a `reason` (`resume`, `earlier_gap`, `continue` or `start`), a
+`reasonText` and, for a step, its `position`. A done lesson is one in `completedLessonIds`, or
+completed or credited in the learning state or the app's record. `basis`, `progressSource` and
+`note` are unchanged in meaning; `basis` now reads `path <id>, current lesson <course>/<lesson>`.
+
 ### AI Learning State
 
 An AI Learning State (`format: "crabrix.ai-learning-state"`, `schemaVersion: 1`) is a
@@ -299,11 +329,36 @@ The server behind that URL has every remote Academy tool plus five more:
 
 | Tool | What it does |
 |---|---|
-| `crabrix_my_progress` | Read-only. The app's record: completed and credited lessons per course, the current and recent lessons, the weakest quiz topics, the tutor plan (path, goal, concepts, assigned lessons and whether each is done) and `capturedAt`. |
-| `crabrix_my_lesson` | Read-only. One lesson (`courseId`, `lessonId`): completed, credited by a bridge lesson (`via`), quiz attempts and correct answers, current or recent, assigned. |
-| `crabrix_my_next` | Read-only. `crabrix_academy_next` with the app's record as the learning state; `pathId` defaults to the tutor plan's path. Also lists open assignments. |
-| `crabrix_assign_lessons` | `lessons` (1–5 `{ courseId, lessonId, reason? }`) and `note?`. Every lesson must exist in the Academy. Sent to the app, which shows it under "From your AI tutor". |
-| `crabrix_set_focus` | `pathId?` (an Academy learning path), `goal?`, `concepts?` (up to 10), `note?`; at least one. |
+| `crabrix_my_progress` | Read-only. The app's record: completed and credited lessons per course (`inAcademy` says whether the public catalog has the course; `catalogNote` names those it lacks), the current and recent lessons, the weakest quiz topics, the tutor plan (path, goal, concepts, assigned lessons with their `state`, `openAssignments`, `assignmentStates`) and `capturedAt`. |
+| `crabrix_my_lesson` | Read-only. One lesson (`courseId`, `lessonId`): completed, credited by a bridge lesson (`via`), quiz attempts and correct answers, current or recent, assigned (with its `state`). |
+| `crabrix_my_next` | Read-only. `crabrix_academy_next` with the app's record as the learning state (see [What to study next](#what-to-study-next)); `pathId` defaults to the tutor plan's path, `currentLessonId` to the app's current lesson. Also lists open assignments: exactly the ones `openAssignments` counts. |
+| `crabrix_assign_lessons` | `lessons` (1–5 `{ courseId, lessonId, reason?, intent? }`) and `note?`. Every lesson must exist in the Academy. Sent to the app, which shows it under "From your AI tutor". `intent: "review"` asks for a lesson to be gone over again. |
+| `crabrix_set_focus` | `pathId?` (an Academy learning path), `goal?`, `concepts?` (up to 10), `note?`, `mode?` (`patch`, the default, or `replace`), `clear?` (fields to remove). See below. |
+
+**Assignment states.** Each assigned lesson has a `state`, by one rule in every tool:
+`pending` (open), `completed` (the app's own checks completed the lesson), `credited` (a completed
+bridge lesson covers it, as recommendations already assume; not open, with `creditedVia`) or
+`review_requested` (a review assignment: open until the app sees the lesson completed again, so
+an earlier completion or credit never closes it). `open` is true for `pending` and
+`review_requested`; `openAssignments` counts exactly those, and `crabrix_my_next` lists exactly
+those. `done` is still the app's own flag (true only for a completed lesson). Review assignments
+need a Crabrix app that keeps them: it echoes `intent: "review"` in the snapshot. An older app
+ignores the intent and keeps an ordinary assignment, and the app's card counts a credited
+lesson as open until the app adopts the same rule.
+
+**Focus: patch or replace.** The app replaces its whole focus with each focus message, so a
+message with only `goal` used to wipe the path and concepts. `crabrix_set_focus` now patches by
+default: it reads the focus from the app's latest snapshot, merges the fields you give and sends
+the full focus, so fields you leave out are kept. To remove a field, name it in `clear` (for
+example `clear: ["note"]`); `null` is not accepted. `mode: "replace"` sends exactly the fields you
+give, and the app drops the others (`clear` is not used with it). A focus with no field at all is
+refused: the learner dismisses a focus in the app. The answer has the full `focus` that was sent,
+`fields` (each `set`, `kept`, `cleared` or `empty`), `basedOn.capturedAt` (the snapshot it was
+merged onto) and `status: "pending"`: the app applies it the next time it syncs, and it is applied
+only once `crabrix_my_progress` shows it. Until then, put every change in one call, because a
+second patch is merged onto the older focus. The snapshot's `tutor.note` is the most recent tutor
+note, which can be the note sent with assigned lessons; when a patch keeps it, `warnings` says
+so. Works with Crabrix 1.2.2 as it is.
 
 Progress is the app's official record and stays read-only: no tool can complete a lesson or
 change an answer, and assigning a lesson marks nothing. Tutor messages are built on the server
@@ -367,14 +422,14 @@ certify every browser. A room link alone never grants execution permission.*
 All three language APIs use the same local protocol core and require Node.js 22+.
 Rust and Go embed that exact bridge; neither needs a global npm installation.
 The Rust crate is published as [`crabrix` on crates.io](https://crates.io/crates/crabrix);
-[API documentation](https://docs.rs/crabrix/0.7.0/crabrix/) describes its typed interface.
+[API documentation](https://docs.rs/crabrix/0.8.0/crabrix/) describes its typed interface.
 Their SDKs provide source, selection, handoff and the same explicitly permitted
 runtime operations through bounded stdio, rather than separate crypto protocols.
 
 ```sh
 # Rust library / optional MCP executable
-cargo add crabrix@0.7.0
-cargo install crabrix --version 0.7.0 --locked
+cargo add crabrix@0.8.0
+cargo install crabrix --version 0.8.0 --locked
 
 # Go library / optional MCP executable
 go get github.com/sergii-ziborov/crabrix-sdk/go/crabrix

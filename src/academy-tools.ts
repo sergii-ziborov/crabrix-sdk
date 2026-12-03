@@ -5,8 +5,8 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { randomBytes } from "node:crypto";
-import { AcademyClient, type AcademyIndex, type AcademyLesson, type AcademyLessonRef, type AcademyOptions,
-  checkId, decodeCursor, page, searchCourses, searchLessons, tokens } from "./academy.js";
+import { AcademyClient, type AcademyCourse, type AcademyIndex, type AcademyLesson, type AcademyLessonRef, type AcademyOptions,
+  catalogInfo, checkId, courseNotFound, decodeCursor, lessonNotFound, page, searchCourses, searchLessons, tokens } from "./academy.js";
 import { CrabrixError, toCrabrixError } from "./errors.js";
 import { learningStateDoneLessons, learningStateTemplate, mergeLearningStates, readLearningState, summarizeLearningState, validateLearningState } from "./learning-state.js";
 import { decodeProgressBackup, learningStateFromBackup, readProgressBackupFile } from "./progress-backup.js";
@@ -47,6 +47,25 @@ export function availability(value: unknown): Record<string, string> {
   if (value !== "released" && value !== "next-app-version") return {};
   return value === "next-app-version" ? { appAvailability: value, appNote: NEXT_APP_NOTE } : { appAvailability: value };
 }
+/**
+ * A course's availability in the App Store app: the API's own value when it sends one, otherwise
+ * derived from its lessons — "released", "next-app-version", or "partial" with the counts.
+ * Nothing when no lesson says (an older API).
+ */
+export function courseAvailability(index: AcademyIndex, course: AcademyCourse): Record<string, unknown> {
+  if (course.appAvailability === "released") return { appAvailability: "released" };
+  if (course.appAvailability === "next-app-version") return { appAvailability: "next-app-version", appNote: COURSE_NEXT_APP_NOTE };
+  let released = 0, nextApp = 0;
+  for (const lesson of index.lessons) if (lesson.courseId === course.id) {
+    if (lesson.appAvailability === "released") released++; else if (lesson.appAvailability === "next-app-version") nextApp++;
+  }
+  if (!released && !nextApp) return {};
+  if (!nextApp) return { appAvailability: "released" };
+  if (!released) return { appAvailability: "next-app-version", appNote: COURSE_NEXT_APP_NOTE };
+  return { appAvailability: "partial", appLessons: { released, nextAppVersion: nextApp },
+    appNote: `${released} of ${released + nextApp} lessons are in the App Store app; the others are on the website now and reach the app in its next version.` };
+}
+const COURSE_NEXT_APP_NOTE = "On the website now; this course reaches the Crabrix iOS app in its next version. Until then an App Store user reads its lessons at their URLs.";
 const PROGRESS_NOTE = "Completion was marked only from completedLessonIds you supplied. Crabrix did not read, verify or store any progress.";
 const OFFICIAL = "Only Crabrix's own checks (the lesson's quick check or compiled lab in the Crabrix app) record official completion.";
 const stateObject = z.record(z.string(), z.unknown());
@@ -99,11 +118,6 @@ function lessonKeys(values: string[] | undefined): Set<string> {
 const isDone = (keys: Set<string>, courseId: string, lessonId: string) => keys.has(lessonId) || keys.has(`${courseId}/${lessonId}`);
 
 const appIndex = (index: AcademyIndex) => new Map(index.lessons.map(lesson => [`${lesson.courseId}/${lesson.id}`, lesson.appAvailability]));
-function findRef(index: AcademyIndex, courseId: string, lessonId: string): AcademyLessonRef {
-  const ref = index.lessons.find(lesson => lesson.courseId === courseId && lesson.id === lessonId);
-  if (!ref) throw new CrabrixError("ACADEMY_NOT_FOUND", `No lesson ${courseId}/${lessonId} in Crabrix Academy ${index.catalogVersion}. Use crabrix_academy_search.`);
-  return ref;
-}
 function refFromKey(index: AcademyIndex, key: string): AcademyLessonRef | undefined {
   const slash = key.indexOf("/");
   return slash > 0 ? index.lessons.find(lesson => lesson.courseId === key.slice(0, slash) && lesson.id === key.slice(slash + 1))
@@ -197,12 +211,30 @@ export type NextOptions = {
 };
 const STATE_WORDING = { path: "the learning state's learningPath", lesson: "the learning state's currentLesson", from: "the learning state", pathField: "learningPath", lessonField: "currentLesson" };
 
-/** crabrix_academy_next: the next lessons from a path, the current lesson and done lessons (caller-supplied or a learning state's). */
+/** Why a lesson is suggested: the unfinished current lesson, a step before it that is not done, the next step after it, or where to start. */
+export type NextReason = "resume" | "earlier_gap" | "continue" | "start";
+/** inProgress: steps remain at or after the current lesson. earlierStepsLeft: nothing is left after it, but earlier steps are not done. */
+export type NextStatus = "inProgress" | "earlierStepsLeft" | "pathComplete" | "courseComplete";
+type Step = { courseId: string; lessonId: string; title: string; url: string; note?: string };
+const stepOf = (lesson: AcademyLessonRef): Step => ({ courseId: lesson.courseId, lessonId: lesson.id, title: lesson.title, url: lesson.url });
+
+/**
+ * crabrix_academy_next: what to study next from a path (or the current lesson's course), the current
+ * lesson and done lessons (caller-supplied, a learning state's or the app's). Read-only and stateless.
+ *
+ * The current lesson is only the one opened last, so it never hides other work: an unfinished current
+ * lesson is `resume`, steps before it that are not done are `missingPrerequisites` (earlier gaps), and
+ * steps after it are `continueAfter`. `next` keeps the order of the path: the current lesson when it is
+ * a step and unfinished, then the earliest gaps, then what follows. `status` says when nothing is left.
+ */
 export async function suggestNext(client: AcademyClient, { pathId, completedLessonIds, currentLessonId, limit, learningState, wording = STATE_WORDING, progress }: NextOptions): Promise<Record<string, unknown>> {
   const fromState = learningState ? stateProgress(learningState, completedLessonIds) : undefined;
   const index = await client.index(), done = fromState?.keys ?? lessonKeys(completedLessonIds), size = limit ?? 3;
   let current = currentLessonId ? refFromKey(index, currentLessonId) : undefined;
-  if (currentLessonId && !current) throw new CrabrixError("ACADEMY_NOT_FOUND", `No lesson ${currentLessonId}. Use crabrix_academy_search.`);
+  if (currentLessonId && !current) {
+    const slash = currentLessonId.indexOf("/");
+    throw lessonNotFound(index, slash > 0 ? currentLessonId.slice(0, slash) : null, slash > 0 ? currentLessonId.slice(slash + 1) : currentLessonId);
+  }
   // Without pathId / currentLessonId, the learning state's learningPath / currentLesson are used; a stale one is skipped and named.
   const unused: string[] = [], stateLesson = !currentLessonId ? fromState?.state.currentLesson : undefined, statePath = !pathId ? fromState?.state.learningPath : undefined;
   if (stateLesson) {
@@ -212,24 +244,54 @@ export async function suggestNext(client: AcademyClient, { pathId, completedLess
   const path = pathId ? await client.path(pathId) : statePath ? await pathOrUndefined(client, statePath) : undefined;
   if (statePath && !path) unused.push(`its ${wording.pathField} ${statePath} is not a Crabrix learning path`);
   const pathNote = !pathId && path ? ` (${wording.path})` : "", lessonNote = stateLesson && current ? ` (${wording.lesson})` : "";
-  let candidates: { courseId: string; lessonId: string; title: string; url: string; note?: string }[];
-  let basis: string;
-  if (path) {
-    const at = current ? path.steps.findIndex(step => step.courseId === current!.courseId && step.lessonId === current!.id) : -1;
-    candidates = path.steps.slice(at + 1).filter(step => !isDone(done, step.courseId, step.lessonId));
-    basis = `path ${path.id}${pathNote}` + (current ? ` after ${current.courseId}/${current.id}${lessonNote}` : "");
-  } else if (current) {
-    const lesson = current, course = index.lessons.filter(item => item.courseId === lesson.courseId), at = course.findIndex(item => item.id === lesson.id);
-    candidates = course.slice(at + 1).filter(item => !isDone(done, item.courseId, item.id)).map(item => ({ courseId: item.courseId, lessonId: item.id, title: item.title, url: item.url }));
-    basis = `course order after ${current.courseId}/${current.id}${lessonNote}`;
+  const app = appIndex(index), open = (step: Step) => !isDone(done, step.courseId, step.lessonId);
+  const suggestion = (step: Step, reason: NextReason, reasonText: string, position?: number) => ({
+    courseId: step.courseId, lessonId: step.lessonId, title: step.title, url: viaAI(step.url), ...(step.note ? { note: step.note } : {}),
+    ...availability(app.get(`${step.courseId}/${step.lessonId}`)), ...(position ? { position } : {}), reason, reasonText });
+  type Suggestion = ReturnType<typeof suggestion>;
+  let basis: string, status: NextStatus, statusText: string, scope: Record<string, unknown>;
+  let resume: Suggestion | null = null, gaps: Suggestion[] = [], after: Suggestion[] = [], next: Suggestion[];
+  if (path || current) {
+    // A path, or the current lesson's course in Academy order.
+    const steps = path ? path.steps : index.lessons.filter(lesson => lesson.courseId === current!.courseId).map(stepOf);
+    const kind = path ? "path" : "course", id = path ? path.id : current!.courseId, label = `${kind} ${id}`;
+    const at = current ? steps.findIndex(step => step.courseId === current!.courseId && step.lessonId === current!.id) : -1;
+    if (current && open(stepOf(current))) resume = at >= 0
+      ? suggestion(steps[at], "resume", `The current lesson (opened last) is not done yet: step ${at + 1} of ${label}. Resume it.`, at + 1)
+      : suggestion(stepOf(current), "resume", `The current lesson (opened last) is not done yet. It is not a step of ${label}.`);
+    steps.forEach((step, position) => {
+      if (position === at || !open(step)) return;
+      if (position < at) gaps.push(suggestion(step, "earlier_gap", `Step ${position + 1} of ${label} comes before the current lesson and is not done yet.`, position + 1));
+      else after.push(suggestion(step, "continue", at >= 0 ? `Step ${position + 1} of ${label}, after the current lesson, is not done yet.` : `Step ${position + 1} of ${label} is not done yet.`, position + 1));
+    });
+    // The path's own order: the unfinished current step, the earliest gaps, then what follows.
+    next = [...(resume && at >= 0 ? [resume] : []), ...gaps, ...after];
+    const doneSteps = steps.filter(step => !open(step)).length, remaining = steps.length - doneSteps;
+    if (!remaining) {
+      status = path ? "pathComplete" : "courseComplete";
+      statusText = `Every step of ${label} is done in the progress given, so nothing is left in it.` + (resume ? " The current lesson is not one of its steps and is not done: offer to resume it." : "") + (path ? " Offer another path, or a review." : "");
+    } else if (at >= 0 && !after.length && gaps.length) {
+      status = "earlierStepsLeft";
+      statusText = `Nothing is left after the current lesson in ${label}, but ${gaps.length} earlier step${gaps.length === 1 ? " is" : "s are"} not done: next lists ${resume ? "the current lesson, then " : ""}the earliest of them.`;
+    } else {
+      status = "inProgress";
+      statusText = `${remaining} of ${steps.length} steps of ${label} ${remaining === 1 ? "is" : "are"} not done.` + (resume && at >= 0 ? " The current lesson is one of them: resume it first." : "")
+        + (gaps.length ? ` ${gaps.length} of them come${gaps.length === 1 ? "s" : ""} before the current lesson; next lists them before what follows it.` : "")
+        + (resume && at < 0 ? ` The current lesson is not a step of ${label} and is not done: it is offered in resume.` : "");
+    }
+    scope = { kind, id, steps: steps.length, done: doneSteps, currentStep: at >= 0 ? at + 1 : null, earlierGaps: gaps.length, remainingAfter: after.length };
+    basis = `${path ? `path ${path.id}${pathNote}` : `course order of ${current!.courseId}`}` + (current ? `, current lesson ${current.courseId}/${current.id}${lessonNote}` + (at < 0 ? ", which is not a step of this path" : "") : "");
   } else {
-    const start = index.lessons.find(lesson => !isDone(done, lesson.courseId, lesson.id) && lesson.courseId === "basics");
-    candidates = start ? [{ courseId: start.courseId, lessonId: start.id, title: start.title, url: start.url }] : [];
+    const basics = index.lessons.filter(lesson => lesson.courseId === "basics"), start = basics.find(lesson => open(stepOf(lesson)));
+    next = after = start ? [suggestion(stepOf(start), "start", "No path or current lesson was given: the first Rust Basics lesson not done yet.", basics.indexOf(start) + 1)] : [];
+    status = start || !basics.length ? "inProgress" : "courseComplete";
+    statusText = start ? "No path or current lesson was given: next is the first Rust Basics lesson not done. Offer a learning path for more." : basics.length ? "Every Rust Basics lesson is done in the progress given. Offer a learning path." : "This catalog has no Rust Basics course. Offer a learning path.";
+    scope = { kind: "start", id: "basics", steps: basics.length, done: basics.filter(lesson => !open(stepOf(lesson))).length, currentStep: null, earlierGaps: 0, remainingAfter: basics.filter(lesson => open(stepOf(lesson))).length };
     basis = "no path or current lesson given: the first Rust Basics lesson not marked complete";
   }
   if (unused.length) basis += `; not used from ${wording.from}: ${unused.join(" and ")}`;
-  const app = appIndex(index);
-  return { catalogVersion: index.catalogVersion, next: candidates.slice(0, size).map(item => ({ ...item, url: viaAI(item.url), ...availability(app.get(`${item.courseId}/${item.lessonId}`)) })), basis,
+  return { catalogVersion: index.catalogVersion, next: next.slice(0, size), basis,
+    status, statusText, resume, missingPrerequisites: gaps.slice(0, size), continueAfter: after.slice(0, size), scope,
     progressSource: progress?.source ?? fromState?.source ?? (completedLessonIds ? "caller" : "none"),
     note: progress?.note ?? fromState?.note ?? (completedLessonIds ? PROGRESS_NOTE : "No progress was supplied, so nothing is assumed complete. Ask the learner where they are, or let them paste an exported AI Learning State."),
     ...(path ? {} : { paths: index.paths.map(item => ({ id: item.id, title: item.title })) }) };
@@ -245,37 +307,38 @@ export function registerAcademy(server: McpServer, academy: AcademyClient | Acad
 
   server.registerTool("crabrix_academy_catalog", {
     title: "Crabrix Academy catalog",
-    description: "List Crabrix Academy courses (compact), or one course's units and lessons with their ids, paginated. Read-only public content; no account. Start here or with crabrix_academy_search.",
+    description: "List Crabrix Academy courses (compact), or one course's units and lessons with their ids, paginated. Read-only public content; no account. Start here or with crabrix_academy_search. catalog names the catalog read (version, crabrix-courses source commit, site); each course says whether it is in the App Store app (appAvailability: released, next-app-version or partial). The public catalog can be older than the Crabrix app, so a course the app has may be missing here.",
     inputSchema: z.object({ courseId: ids.courseId.optional(), cursor, limit: z.number().int().min(1).max(50).optional() }).strict(), annotations: read,
   }, async ({ courseId, cursor: after, limit }) => run(async () => {
-    const index = await client.index(), size = limit ?? 20;
+    const index = await client.index(), size = limit ?? 20, catalog = catalogInfo(index, client.origin);
     if (!courseId) {
       const scope = `catalog:${index.catalogVersion}`;
       const listed = page(index.courses.map(course => ({ id: course.id, title: course.title, subtitle: course.subtitle, level: course.level,
-        lessonCount: course.lessonCount, unitCount: course.units.length, url: course.url })), decodeCursor(after, scope), size, scope);
-      return { catalogVersion: index.catalogVersion, platforms: index.platforms ?? {}, courses: listed.items, total: listed.total,
+        lessonCount: course.lessonCount, unitCount: course.units.length, url: course.url, ...courseAvailability(index, course) })), decodeCursor(after, scope), size, scope);
+      return { catalogVersion: index.catalogVersion, catalog, platforms: index.platforms ?? {}, courses: listed.items, total: listed.total,
         learningPaths: index.paths.map(path => ({ id: path.id, title: path.title })), ...(listed.nextCursor ? { nextCursor: listed.nextCursor } : {}) };
     }
     const course = index.courses.find(item => item.id === checkId(courseId, "course"));
-    if (!course) throw new CrabrixError("ACADEMY_NOT_FOUND", `No course ${courseId}. Call crabrix_academy_catalog without courseId for the list.`);
+    if (!course) throw courseNotFound(index, courseId);
     const refs = new Map(index.lessons.filter(lesson => lesson.courseId === course.id).map(lesson => [lesson.id, lesson]));
     const rows = course.units.flatMap(unit => unit.lessonIds.map(id => ({ unitId: unit.id, unitTitle: unit.title, lessonId: id, title: refs.get(id)?.title ?? id,
       minutes: refs.get(id)?.minutes, exerciseKind: refs.get(id)?.exerciseKind })));
     const scope = `course:${course.id}:${index.catalogVersion}`, listed = page(rows, decodeCursor(after, scope), size, scope);
-    return { catalogVersion: index.catalogVersion, course: { id: course.id, title: course.title, subtitle: course.subtitle, level: course.level, url: course.url, lessonCount: course.lessonCount,
-      units: course.units.map(unit => ({ id: unit.id, title: unit.title, subtitle: unit.subtitle, lessonCount: unit.lessonIds.length })) },
+    return { catalogVersion: index.catalogVersion, catalog, course: { id: course.id, title: course.title, subtitle: course.subtitle, level: course.level, url: course.url, lessonCount: course.lessonCount,
+      ...courseAvailability(index, course), units: course.units.map(unit => ({ id: unit.id, title: unit.title, subtitle: unit.subtitle, lessonCount: unit.lessonIds.length })) },
       lessons: listed.items, total: listed.total, ...(listed.nextCursor ? { nextCursor: listed.nextCursor } : {}) };
   }));
 
   server.registerTool("crabrix_academy_search", {
     title: "Search Crabrix Academy",
-    description: "Full-text search over lesson titles, concepts, summaries, rules, course and unit titles, including the Rust for C and Rust for Node.js bridge courses. Returns lesson ids and URLs, ranked deterministically.",
+    description: "Full-text search over lesson titles, concepts, summaries, rules, course and unit titles, including the Rust for C and Rust for Node.js bridge courses. Returns lesson ids and URLs, ranked deterministically, and the catalog searched. A courseId the catalog does not have is ACADEMY_NOT_FOUND.",
     inputSchema: z.object({ query: z.string().min(1).max(200), courseId: ids.courseId.optional(), limit: z.number().int().min(1).max(20).optional(), cursor }).strict(), annotations: read,
   }, async ({ query, courseId, limit, cursor: after }) => run(async () => {
     const index = await client.index(), scope = `search:${index.catalogVersion}:${courseId ?? ""}:${tokens(query).join(" ")}`, offset = decodeCursor(after, scope);
+    if (courseId && !index.courses.some(course => course.id === courseId)) throw courseNotFound(index, checkId(courseId, "course"));
     const hits = searchLessons(index, query, courseId), listed = page(hits, offset, limit ?? 8, scope);
-    return { catalogVersion: index.catalogVersion, query, results: listed.items.map(hit => ({ ...compactRef(hit.lesson), score: Math.round(hit.score * 100) / 100 })),
-      total: listed.total, ...(offset === 0 && !courseId ? { courses: searchCourses(index, query).slice(0, 3).map(course => ({ id: course.id, title: course.title, url: course.url })) } : {}),
+    return { catalogVersion: index.catalogVersion, catalog: catalogInfo(index, client.origin), query, results: listed.items.map(hit => ({ ...compactRef(hit.lesson), score: Math.round(hit.score * 100) / 100 })),
+      total: listed.total, ...(offset === 0 && !courseId ? { courses: searchCourses(index, query).slice(0, 3).map(course => ({ id: course.id, title: course.title, url: course.url, ...courseAvailability(index, course) })) } : {}),
       ...(listed.nextCursor ? { nextCursor: listed.nextCursor } : {}) };
   }));
 
@@ -394,7 +457,7 @@ export function registerAcademy(server: McpServer, academy: AcademyClient | Acad
 
   server.registerTool("crabrix_academy_next", {
     title: "Suggest the next lesson",
-    description: "Suggest what to study next from a learning path, the current lesson, completedLessonIds you supply and, optionally, the learner's AI Learning State (learningState: its officialProgress completed and credited lessons count as done, evidence does not, and its learningPath and currentLesson are used when pathId or currentLessonId is not given; basis says which). Crabrix does not read or store the learner's progress here; never present caller-supplied progress or the learner's state as official.",
+    description: "Suggest what to study next from a learning path, the current lesson, completedLessonIds you supply and, optionally, the learner's AI Learning State (learningState: its officialProgress completed and credited lessons count as done, evidence does not, and its learningPath and currentLesson are used when pathId or currentLessonId is not given; basis says which). The current lesson is only the one opened last, so it never hides other work: resume is the current lesson when it is not done, missingPrerequisites are the path's (or course's) earlier steps that are not done, continueAfter the steps after it. next follows the path's order: the unfinished current step, then the earliest gaps, then what follows; each suggestion has a reason (resume, earlier_gap, continue or start). status is inProgress, earlierStepsLeft (nothing left after the current lesson, earlier steps not done), pathComplete or courseComplete. Read-only: Crabrix does not read, store or change the learner's progress here; never present caller-supplied progress or the learner's state as official.",
     inputSchema: z.object({ pathId: z.string().min(1).max(128).optional(), completedLessonIds: lessonIdList.optional(), currentLessonId: z.string().min(1).max(300).optional(),
       limit: z.number().int().min(1).max(5).optional(), learningState: stateObject.optional() }).strict(), annotations: read,
   }, async ({ pathId, completedLessonIds, currentLessonId, limit, learningState }) => run(() => suggestNext(client, { pathId, completedLessonIds, currentLessonId, limit, learningState })));
